@@ -1,0 +1,12 @@
+﻿{
+  "name": "instagram-userbot",
+  "version": "1.0.0",
+  "private": true,
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js"
+  },
+  "dependencies": {
+    "instagram_mqtt": "1.2.3"
+  }
+}
