@@ -12,6 +12,11 @@
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
+const express = require("express");
+const app = express();
+
+const PORT = process.env.PORT || 3000;
+
 
 // ─── .env loader (tiny built-in parser — no extra dependency) ────────────────
 // Real environment variables always win over values from the file.
@@ -137,6 +142,23 @@ if (!CONFIG.COMMAND_PREFIX || /\s/.test(CONFIG.COMMAND_PREFIX) || CONFIG.COMMAND
   CONFIG.COMMAND_PREFIX = '.';
 }
 // ─── END CONFIG ──────────────────────────────────────────────────────────────
+
+//dummy http
+
+app.get("/", (req, res) => {
+    res.status(200).send("Server is alive!");
+});
+
+app.get("/health", (req, res) => {
+    res.status(200).json({
+        status: "healthy",
+        uptime: process.uptime()
+    });
+});
+
+app.listen(PORT, "0.0.0.0", () => {
+    console.log(`HTTP server listening on port ${PORT}`);
+});
 
 // ══════════════════════════════════════════════════════════════════════════════
 //  Logger — leveled, timestamped, de-duplicated warnings
