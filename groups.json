@@ -1,0 +1,15 @@
+{
+  "340282366841710301281154842186485285621": {
+    "adminOnly": false,
+    "title": "",
+    "welcome": {
+      "enabled": false,
+      "text": null
+    },
+    "goodbye": {
+      "enabled": false,
+      "text": null
+    },
+    "members": null
+  }
+}

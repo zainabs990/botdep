@@ -83,6 +83,9 @@ const CONFIG = {
   SUDO_FILE: path.join(__dirname, 'sudo.json'),
   GROUPS_FILE: path.join(__dirname, 'groups.json'),
 
+  AUTOKICK_FILE: path.join(__dirname, 'autokick.json'),
+  AUTOKICK_POLL_MS: envInt('AUTOKICK_POLL_MS', 15000, 5000, 300000), // 5s–5min, default 15s
+
   // ── Modern Instagram Android App Constants ──
   APP_VERSION: envStr('IG_APP_VERSION', '355.0.0.0.78'),
   APP_VERSION_CODE: envStr('IG_APP_VERSION_CODE', '614923075'),
@@ -290,9 +293,11 @@ function writeFileAtomic(filePath, data, mode = 0o600) {
 
 function describeError(err) {
   if (!err) return 'unknown error';
+  const status = err.response && err.response.statusCode;
   const body = err.response && err.response.body;
   const fromBody = body && (body.message || body.error_title || body.error_type);
-  return truncate(String(fromBody || err.message || err), 200);
+  const base = fromBody || err.message || err;
+  return truncate(status ? `[${status}] ${base}` : String(base), 200);
 }
 
 function errorFingerprint(err) {
@@ -310,7 +315,7 @@ function errorFingerprint(err) {
 function isRateLimitError(err) {
   const status = err && err.response && err.response.statusCode;
   if (status === 429) return true;
-  return /(rate.?limit|too many|try again later|please wait|feedback_required|action_blocked|spam|temporarily)/i
+  return /(rate.?limit|too many requests|try again later|please wait|feedback_required|action_blocked)/i
     .test(errorFingerprint(err));
 }
 
@@ -481,6 +486,11 @@ async function replyToMessage(ig, threadId, itemId, text, targetClientContext) {
     method: 'POST',
     form,
   });
+
+  if (body && body.status && body.status !== 'ok') {
+    throw new Error(body.message || `Instagram rejected the reply (status: ${body.status})`);
+  }
+
   return body;
 }
 
@@ -510,7 +520,11 @@ async function sendText(ig, threadId, text) {
 
 /** Send a (possibly long) command reply as one or more quote-replies. */
 async function sendReplyChunks(ig, threadId, itemId, reply, targetClientContext) {
-  const chunks = chunkText(String(reply)).slice(0, CONFIG.MAX_REPLY_CHUNKS);
+  const all = chunkText(String(reply));
+  const chunks = all.slice(0, CONFIG.MAX_REPLY_CHUNKS);
+  if (all.length > chunks.length) {
+    chunks[chunks.length - 1] += `\n… (${all.length - chunks.length} more chunk(s) omitted)`;
+  }
   for (let i = 0; i < chunks.length; i++) {
     if (i > 0) await sleep(700);
     await replyToMessage(ig, threadId, itemId, chunks[i], targetClientContext);
@@ -924,12 +938,9 @@ class SlideManager extends RepeaterManager {
   }
 
   async sendOnce(task) {
-    const body = await replyToMessage(
+    await replyToMessage(
       this.ig, task.threadId, task.currentTargetItemId, this.currentText(task), task.currentTargetClientContext
     );
-    if (body && body.status && body.status !== 'ok') {
-      throw new Error(body.message || `Instagram rejected the reply (status: ${body.status})`);
-    }
   }
 
   async onSendError(task) {
@@ -993,6 +1004,8 @@ let slideManager;
 let spamManager;
 
 function createRepeaters() {
+  if (slideManager) slideManager.stopEverything();
+  if (spamManager) spamManager.stopEverything();
   const globalCount = () =>
     (slideManager ? slideManager.totalCount() : 0) + (spamManager ? spamManager.totalCount() : 0);
   slideManager = new SlideManager(sendLimiter, {
@@ -1120,6 +1133,7 @@ async function loadGroup(ctx) {
 async function resolveTargetUser(ctx, thread, argText) {
   if (ctx.repliedToMessage && ctx.repliedToMessage.user_id) {
     const id = String(ctx.repliedToMessage.user_id);
+    if (!/^\d+$/.test(id)) return { error: '⚠️ Invalid user id in quoted message.' };
     const known = findMember(thread, id);
     return { userId: id, username: known ? known.username : '' };
   }
@@ -1213,6 +1227,180 @@ class GroupStore {
     return out;
   }
 }
+
+// ══════════════════════════════════════════════════════════════════════════════
+//  AutoKick — per-group list of users to remove repeatedly whenever they
+//  reappear in the group. Persisted in autokick.json.
+// ══════════════════════════════════════════════════════════════════════════════
+
+class AutoKickStore {
+  constructor(filePath) {
+    this.filePath = filePath;
+    // Map<threadId, Map<userId, { userId, username, addedAt }>>
+    this.groups = new Map();
+    this.load();
+  }
+
+  load() {
+    try {
+      if (!fs.existsSync(this.filePath)) return;
+      const data = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+      for (const [threadId, users] of Object.entries(data)) {
+        if (!isValidThreadId(threadId) || !users || typeof users !== 'object') continue;
+        const m = new Map();
+        for (const [uid, entry] of Object.entries(users)) {
+          if (!/^\d+$/.test(uid) || !entry || typeof entry !== 'object') continue;
+          m.set(uid, {
+            userId: uid,
+            username: typeof entry.username === 'string' ? entry.username : '',
+            addedAt: entry.addedAt || new Date().toISOString(),
+          });
+        }
+        if (m.size) this.groups.set(threadId, m);
+      }
+      const total = Array.from(this.groups.values()).reduce((n, m) => n + m.size, 0);
+      logger.info(`[AUTOKICK] Loaded ${total} auto-kick target(s) across ${this.groups.size} group(s).`);
+    } catch (err) {
+      logger.error('[AUTOKICK:LOAD_ERR]', describeError(err));
+    }
+  }
+
+  save() {
+    try {
+      const obj = {};
+      for (const [tid, m] of this.groups) {
+        const users = {};
+        for (const [uid, entry] of m) users[uid] = entry;
+        obj[tid] = users;
+      }
+      writeFileAtomic(this.filePath, JSON.stringify(obj, null, 2));
+    } catch (err) {
+      logger.error('[AUTOKICK:SAVE_ERR]', describeError(err));
+    }
+  }
+
+  add(threadId, userId, username) {
+    const tid = String(threadId);
+    const uid = String(userId);
+    if (!this.groups.has(tid)) this.groups.set(tid, new Map());
+    const m = this.groups.get(tid);
+    const existed = m.has(uid);
+    m.set(uid, { userId: uid, username: username || '', addedAt: new Date().toISOString() });
+    this.save();
+    return !existed;
+  }
+
+  remove(threadId, userId) {
+    const tid = String(threadId);
+    const uid = String(userId);
+    const m = this.groups.get(tid);
+    if (!m || !m.has(uid)) return false;
+    m.delete(uid);
+    if (m.size === 0) this.groups.delete(tid);
+    this.save();
+    return true;
+  }
+
+  removeAll(threadId) {
+    const tid = String(threadId);
+    const m = this.groups.get(tid);
+    if (!m) return 0;
+    const n = m.size;
+    this.groups.delete(tid);
+    this.save();
+    return n;
+  }
+
+  list(threadId) {
+    const m = this.groups.get(String(threadId));
+    return m ? Array.from(m.values()) : [];
+  }
+
+  isListed(threadId, userId) {
+    const m = this.groups.get(String(threadId));
+    return Boolean(m && m.has(String(userId)));
+  }
+
+  allThreadIds() {
+    return Array.from(this.groups.keys());
+  }
+}
+
+class AutoKickManager {
+  constructor(store, ig, adminCheck) {
+    this.store = store;
+    this.ig = ig;
+    this.adminCheck = adminCheck; // async (threadId) => { ok: boolean, reason?: string }
+    this.timer = null;
+    this.ticking = false;
+    this.stopped = false;
+  }
+
+  start() {
+    if (this.timer) return;
+    this.timer = setInterval(() => this._tick().catch((e) => logger.debug('[AUTOKICK:tick]', describeError(e))), CONFIG.AUTOKICK_POLL_MS);
+    logger.info(`[AUTOKICK] Poller started (every ${CONFIG.AUTOKICK_POLL_MS / 1000}s).`);
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+  }
+
+  async _tick() {
+    if (this.stopped || this.ticking) return;
+    this.ticking = true;
+    try {
+      for (const threadId of this.store.allThreadIds()) {
+        if (this.stopped) break;
+        await this._checkThread(threadId);
+        await sleep(300); // breathe between threads
+      }
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  async _checkThread(threadId) {
+    const targets = this.store.list(threadId);
+    if (!targets.length) return;
+
+    let thread;
+    try {
+      thread = await fetchThread(this.ig, threadId);
+    } catch (err) {
+      logger.debug(`[AUTOKICK] fetch failed for ${threadId}: ${describeError(err)}`);
+      return;
+    }
+    if (!thread || !thread.is_group) return;
+
+    // Only attempt if the bot is admin (otherwise IG will reject anyway).
+    const admins = adminIdSet(thread);
+    if (!admins || !admins.has(String(CONFIG.DS_USER_ID))) {
+      logger.debug(`[AUTOKICK] ${threadId}: bot is not admin — skipping re-kick.`);
+      return;
+    }
+
+    for (const t of targets) {
+      if (this.stopped) return;
+      if (!isMember(thread, t.userId)) continue;
+
+      try {
+        await directThreadPost(this.ig, threadId, 'remove_users', {
+          user_ids: JSON.stringify([t.userId]),
+        });
+        logger.info(`[AUTOKICK] Re-kicked ${labelFor(t)} from ${threadId}.`);
+      } catch (err) {
+        logger.warn(`[AUTOKICK] Could not re-kick ${labelFor(t)} from ${threadId}: ${describeError(err)}`);
+      }
+      await sleep(500);
+    }
+  }
+}
+
+let autoKickStore;
+let autoKickManager;
 
 let groupStore;
 let groupEvents;
@@ -1848,10 +2036,11 @@ commands.set('kick', {
     const target = await resolveTargetUser(ctx, g.thread, ctx.argText);
     if (!target) return `⚠️ Usage: ${P}kick @username`;
     if (target.error) return target.error;
-    if (sudoManager.isOwner(target.userId)) return `⚠️ The bot account cannot remove itself with this command.`;
+    if (sudoManager.isOwner(target.userId)) return `⚠️ Cannot target the bot/owner account.`;
     if (!isMember(g.thread, target.userId)) return `ℹ️ ${labelFor(target)} is not in this group.`;
     const admins = adminIdSet(g.thread);
-    if (admins && !admins.has(String(CONFIG.DS_USER_ID))) {
+    if (!admins) return `❌ Instagram did not expose admin information for this chat, so I cannot safely remove members.`;
+    if (!admins.has(String(CONFIG.DS_USER_ID))) {
       return `❌ The bot account is not an admin of this group, so Instagram will not allow removing members.`;
     }
     try {
@@ -1863,6 +2052,81 @@ commands.set('kick', {
     return confirmLine(ok, `Removed ${labelFor(target)} from the group.`);
   },
 });
+
+commands.set('block', {
+  description: `(exp) Remove a member and keep auto-kicking them if re-added. ${P}block @username (or quote)`,
+  ownerOnly: true,
+  handler: async (ctx) => {
+    const g = await loadGroup(ctx);
+    if (g.error) return g.error;
+    const target = await resolveTargetUser(ctx, g.thread, ctx.argText);
+    if (!target) return `⚠️ Usage: ${P}block @username`;
+    if (target.error) return target.error;
+    if (sudoManager.isOwner(target.userId)) return `⚠️ Cannot target the bot/owner account.`;
+
+    const admins = adminIdSet(g.thread);
+    if (!admins) return `❌ Instagram did not expose admin information for this chat, so I cannot safely remove members.`;
+    if (!admins.has(String(CONFIG.DS_USER_ID))) {
+      return `❌ The bot account is not an admin of this group, so Instagram will not allow removing members.`;
+    }
+
+    const inGroup = isMember(g.thread, target.userId);
+
+    if (inGroup) {
+      try {
+        await directThreadPost(ctx.ig, ctx.threadId, 'remove_users', { user_ids: JSON.stringify([target.userId]) });
+      } catch (err) {
+        return `❌ Could not remove ${labelFor(target)}: ${describeError(err)}`;
+      }
+    }
+
+    const newlyAdded = autoKickStore.add(ctx.threadId, target.userId, target.username || '');
+    autoKickManager.start();
+
+    const ok = inGroup
+      ? await verifyThread(ctx.ig, ctx.threadId, (t) => !isMember(t, target.userId))
+      : null;
+
+    const base = inGroup
+      ? `Removed ${labelFor(target)} and added to the auto-kick list.`
+      : `${labelFor(target)} was not in this group; added to the auto-kick list.`;
+
+    const tail = newlyAdded
+      ? `\n🔁 I will keep removing them every ${CONFIG.AUTOKICK_POLL_MS / 1000}s if they are re-added.`
+      : `\n🔁 Already on the auto-kick list for this group.`;
+
+    return (inGroup ? confirmLine(ok, base) : `✅ ${base}`) + tail;
+  },
+});
+
+commands.set('unblock', {
+  description: `Stop auto-kicking a user in this group. ${P}unblock @username (or quote)`,
+  ownerOnly: true,
+  handler: async (ctx) => {
+    const g = await loadGroup(ctx);
+    if (g.error) return g.error;
+    const target = await resolveTargetUser(ctx, g.thread, ctx.argText);
+    if (!target) return `⚠️ Usage: ${P}unblock @username`;
+    if (target.error) return target.error;
+    if (!autoKickStore.isListed(ctx.threadId, target.userId)) {
+      return `ℹ️ ${labelFor(target)} is not on the auto-kick list for this group.`;
+    }
+    autoKickStore.remove(ctx.threadId, target.userId);
+    return `✅ ${labelFor(target)} removed from the auto-kick list for this group.`;
+  },
+});
+
+commands.set('unblockall', {
+  description: `Clear the entire auto-kick list for this group. ${P}unblockall`,
+  ownerOnly: true,
+  handler: async (ctx) => {
+    const count = autoKickStore.removeAll(ctx.threadId);
+    if (count === 0) return `ℹ️ The auto-kick list for this group is already empty.`;
+    return `🗑️ Removed ${count} user(s) from the auto-kick list for this group.`;
+  },
+});
+
+
 
 commands.set('promote', {
   description: `(exp) Make a member admin. ${P}promote @username (or quote)`,
@@ -2147,6 +2411,8 @@ async function main() {
     sudoManager = new SudoManager(CONFIG.SUDO_FILE, CONFIG.DS_USER_ID);
     groupStore = new GroupStore(CONFIG.GROUPS_FILE);
 
+    autoKickStore = new AutoKickStore(CONFIG.AUTOKICK_FILE);
+
     // ── 1. Create extended client with realtime ──
     const rawClient = new IgApiClientExt();
     const ig = withRealtime(rawClient);
@@ -2158,6 +2424,9 @@ async function main() {
     spamManager.notify = notify;
     groupEvents = new GroupEvents(groupStore);
     groupEvents.setClient(ig);
+
+    autoKickManager = new AutoKickManager(autoKickStore, ig);
+    autoKickManager.start();
 
     // ── 2. Generate deterministic device fingerprint ──
     ig.state.generateDevice(CONFIG.USERNAME);
@@ -2261,7 +2530,7 @@ async function main() {
         reconnectAttempts = 0;
         isReconnecting = false;
         logger.info('[MQTT] ✓ Connected and iris-subscribed.');
-        if (!initial) groupEvents.resyncAll({ silent: false });
+        if (!initial) groupEvents.resyncAll({ silent: true });
         return true;
       } catch (err) {
         if (isAuthError(err)) {
@@ -2462,6 +2731,7 @@ async function main() {
         slideManager.stopEverything();
         spamManager.stopEverything();
         groupEvents.stop();
+        autoKickManager.stop();
       } catch { }
       try {
         await Promise.race([ig.realtime.disconnect(), sleep(5000)]);
