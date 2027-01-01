@@ -1,0 +1,18 @@
+{
+  "name": "igbot",
+  "version": "2.0.0",
+  "description": "Instagram DM/group userbot with / commands",
+  "main": "bot.js",
+  "scripts": {
+    "start": "node bot.js",
+    "check": "node --check bot.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "ffmpeg-static": "^5.3.0",
+    "instagram_mqtt": "^1.2.0"
+  }
+}
