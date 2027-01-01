@@ -45,9 +45,11 @@ async function dispatchCommand(ctx) {
 
   ctx.argText = parsed.argText;
 
-  if (cmd.ownerOnly && !ctx.isOwner) {
-    await safeReply(ctx, '🔒 This command is restricted to the bot owner.');
-    return true;
+  // ── GLOBAL OWNER + SUDO LOCK ──
+  // Only owner or sudo users can run ANY command
+  if (!ctx.isOwner && !ctx.isSudo) {
+    logger.debug(`[CMD] Ignored "${parsed.name}" from non-authorized ${ctx.userId}`);
+    return true; // silently ignore (no reply)
   }
 
   try {
